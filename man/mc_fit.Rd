@@ -9,7 +9,9 @@ mc_fit(spec, control = list())
 \arguments{
 \item{spec}{A mc_spec object}
 
-\item{control}{Engine-specific control list}
+\item{control}{Engine-specific control list. Supply \code{cure_only} and
+\code{latency_only} as vectors of formula term names to assign covariates
+to only one model component.}
 }
 \description{
 Fit a mixture cure model

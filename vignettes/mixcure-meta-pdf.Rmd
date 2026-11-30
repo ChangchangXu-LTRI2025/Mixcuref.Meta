@@ -21,18 +21,23 @@ knitr::opts_chunk$set(
 
 ## Overview
 
-This vignette demonstrates the use of `Mixcuref.Meta` with real breast cancer datasets:
+`Mixcuref.Meta` provides a common interface to three mixture cure model
+packages:
 
-- `ANNbcBMdat1`
-- `ANNbcBMdat2`
-- `ANNbcBMdat5`
-- `ANNbcBMdat5_miss` (contains missing values)
+- `mixcuref`;
+- `mixcuref.cr`; and
+- `ClipMixcure`.
+
+This vignette illustrates the interface using the breast cancer datasets
+`ANNbcBMdat1`, `ANNbcBMdat2`, `ANNbcBMdat5`, and `ANNbcBMdat5_miss`.
+The last dataset contains missing biomarker values and is used to demonstrate
+the MI-ECD and MI-cECD preparation functions supplied by `ClipMixcure`.
 
 ---
 
-## Example 1: Standard mixture cure model (ANNbcBMdat1)
+## Example 1: Standard mixture cure model (`ANNbcBMdat1`)
 
-```{r}
+```{r standard-model}
 library(Mixcuref.Meta)
 library(mixcuref)
 library(survival)
@@ -54,29 +59,9 @@ summary(fit1$engine_fit)
 
 ---
 
-## Example 2: Firth-type penalised estimation (ANNbcBMdat5)
+## Example 2: PLCR confidence region (`ANNbcBMdat2`)
 
-```{r}
-data(ANNbcBMdat5)
-
-spec3 <- mc_spec(
-  incidence = ~ Her2 + MENS0,
-  latency   = ~ Her2 + MENS0,
-  data      = ANNbcBMdat5,
-  time      = "Time",
-  status    = "CENS",
-  engine    = "mixcuref"
-)
-
-fit3 <- mc_fit(spec3, control = list(pl = TRUE))
-summary(fit3$engine_fit)
-```
-
----
-
-## Example 3: PLCR confidence region (ANNbcBMdat2)
-
-```{r}
+```{r plcr-model}
 library(mixcuref.cr)
 
 data(ANNbcBMdat2)
@@ -90,25 +75,73 @@ spec2 <- mc_spec(
   engine    = "mixcuref.cr"
 )
 
-fit2 <- mc_fit(spec2, control = list(apct = 0.05, pl = FALSE))
+fit2 <- mc_fit(
+  spec2,
+  control = list(
+    apct = 0.05,
+    pl   = FALSE
+  )
+)
 
 plcr_obj <- fit2$engine_fit
-plot.mixcure.penal.polar.plcr(plcr_obj, cr_type = "PLCR")
-mixcure.penal.plcr.area(plcr_obj)
+
+# Confidence-region edge points
+head(plcr_obj$plcr)
+
+# Confidence-region plot
+mixcuref.cr::plot.mixcure.penal.polar.plcr(
+  plcr_obj,
+  cr_type = "PLCR"
+)
+
+# Confidence-region area
+mixcuref.cr::mixcure.penal.plcr.area(plcr_obj)
 ```
 
 ---
 
+## Example 3: Firth-type penalised estimation (`ANNbcBMdat5`)
 
-## Example 4: Multiple imputation + CLIP inference (ANNbcBMdat5_miss)
+```{r firth-model}
+data(ANNbcBMdat5)
 
-```{r}
+spec3 <- mc_spec(
+  incidence = ~ Her2 + MENS0,
+  latency   = ~ Her2 + MENS0,
+  data      = ANNbcBMdat5,
+  time      = "Time",
+  status    = "CENS",
+  engine    = "mixcuref"
+)
+
+fit3 <- mc_fit(
+  spec3,
+  control = list(pl = TRUE)
+)
+
+summary(fit3$engine_fit)
+```
+
+---
+
+## Example 4: Multiple imputation and CLIP inference (`ANNbcBMdat5_miss`)
+
+The original `ClipMixcure` workflow first imputes the missing biomarker values
+with `mice()`, passes the resulting `mids` object through the meta-layer, and
+then computes CLIP confidence intervals from the fitted imputation object.
+
+```{r clip-basic-workflow}
 library(mice)
 library(ClipMixcure)
+library(survival)
 
 data(ANNbcBMdat5_miss)
 
-imp <- mice(ANNbcBMdat5_miss, m = 5, print = FALSE)
+imp <- mice(
+  ANNbcBMdat5_miss,
+  m = 5,
+  print = FALSE
+)
 
 spec4 <- mc_spec(
   incidence = ~ 1,
@@ -128,5 +161,167 @@ fit4 <- mc_fit(
   )
 )
 
-clip.mixcure(obj = fit4$engine_fit, pl = FALSE)
+clip.mixcure(
+  obj = fit4$engine_fit,
+  pl  = FALSE
+)
 ```
+
+In addition to this direct workflow, `ClipMixcure` provides two structured
+preparation strategies:
+
+1. **MI-ECD**, implemented by `mi_ecd()`; and
+2. **MI-cECD**, implemented by `mi_cecd()`.
+
+Both master functions return a `mids` object that can be supplied directly to
+`mc_spec()` and `mc_fit()`. They incorporate construction of the auxiliary
+variables, the `mice` predictor matrix, passive-imputation rules, and the
+multiple-imputation call. The lower-level preparation functions therefore do
+not need to be called separately by the user.
+
+The following objects are shared by the MI-ECD and MI-cECD examples.
+
+```{r clip-master-setup}
+biomarkers <- c(
+  "Her2", "KI67", "ER", "PR", "MENS0", "TUMCT"
+)
+
+clip_formula <- survival::Surv(Time, CENS == 1) ~
+  Her2 + KI67 + ER + PR + MENS0 + TUMCT
+
+# The formula contains an intercept and six biomarker coefficients in each
+# mixture-cure component, followed by one Weibull shape parameter.
+clip_init <- c(
+  2, rep(0.1, length(biomarkers)),
+  -10, rep(0.1, length(biomarkers)),
+  1
+)
+```
+
+### 4.1 MI-ECD imputed data
+
+`mi_ecd()` calls `prepare_clip_mi_data()` internally. It creates the
+`H0T_exp<covariate>` and `CENS_<covariate>` auxiliary variables, constructs the
+predictor matrix and passive-imputation methods, and runs `mice()`. Its final
+output is the `mids` object `imp_ecd`.
+
+```{r mi-ecd-preparation}
+imp_ecd <- ClipMixcure::mi_ecd(
+  data       = ANNbcBMdat5_miss,
+  covariates = biomarkers,
+  time       = "Time",
+  status     = "CENS",
+  shape      = 1.84,
+  m          = 20,
+  maxit      = 20,
+  seed       = 24415,
+  printFlag  = FALSE
+)
+
+class(imp_ecd)
+head(mice::complete(imp_ecd, action = 1))
+```
+
+The returned `imp_ecd` object is passed directly to the meta-layer.
+
+```{r mi-ecd-fit}
+spec_ecd <- mc_spec(
+  incidence = ~ 1,
+  latency   = ~ 1,
+  data      = imp_ecd,
+  time      = "Time",
+  status    = "CENS",
+  engine    = "ClipMixcure"
+)
+
+fit_ecd <- mc_fit(
+  spec_ecd,
+  control = list(
+    method  = "penal_mi",
+    formula = clip_formula,
+    init    = clip_init,
+    pl      = FALSE
+  )
+)
+
+clip_ci_ecd <- ClipMixcure::clip.mixcure(
+  obj = fit_ecd$engine_fit,
+  pl  = FALSE
+)
+
+clip_ci_ecd
+```
+
+### 4.2 MI-cECD imputed data
+
+`mi_cecd()` calls `prepare_cecd_mi_data()` internally. It generates the latent
+cure indicator `Cind`, constructs the cECD auxiliary variables, creates the
+predictor matrix and passive-imputation methods, and runs `mice()`. Its final
+output is the `mids` object `imp_cecd`.
+
+The function requires a subject-specific vector `cure_prob`, with one cure
+probability in `[0, 1]` per row of `ANNbcBMdat5_miss`. These probabilities must
+be estimated or otherwise justified before calling `mi_cecd()`. For observed
+event subjects, `Cind` is fixed at zero; for censored subjects, it is drawn from
+a Bernoulli distribution using the supplied cure probability.
+
+```{r mi-cecd-preparation}
+# Supply an estimated cure-probability vector before running this code:
+# cure_prob <- ...
+
+stopifnot(
+  exists("cure_prob"),
+  length(cure_prob) == nrow(ANNbcBMdat5_miss),
+  all(is.na(cure_prob) | (cure_prob >= 0 & cure_prob <= 1))
+)
+
+imp_cecd <- ClipMixcure::mi_cecd(
+  data       = ANNbcBMdat5_miss,
+  covariates = biomarkers,
+  time       = "Time",
+  status     = "CENS",
+  cure_prob  = cure_prob,
+  m          = 20,
+  maxit      = 20,
+  seed       = 24415,
+  cure_seed  = 24415,
+  printFlag  = FALSE
+)
+
+class(imp_cecd)
+head(mice::complete(imp_cecd, action = 1))
+```
+
+The returned `imp_cecd` object follows the same meta-layer fitting workflow.
+
+```{r mi-cecd-fit}
+spec_cecd <- mc_spec(
+  incidence = ~ 1,
+  latency   = ~ 1,
+  data      = imp_cecd,
+  time      = "Time",
+  status    = "CENS",
+  engine    = "ClipMixcure"
+)
+
+fit_cecd <- mc_fit(
+  spec_cecd,
+  control = list(
+    method  = "penal_mi",
+    formula = clip_formula,
+    init    = clip_init,
+    pl      = FALSE
+  )
+)
+
+clip_ci_cecd <- ClipMixcure::clip.mixcure(
+  obj = fit_cecd$engine_fit,
+  pl  = FALSE
+)
+
+clip_ci_cecd
+```
+
+The two master preparation functions differ in how their auxiliary variables
+are defined, but both return a `mids` object and therefore share the same
+`mc_spec()` / `mc_fit()` / `clip.mixcure()` analysis path.
